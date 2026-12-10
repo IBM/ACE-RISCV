@@ -27,9 +27,12 @@ use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 use spin::{Mutex, Once};
 
-// Block sizes in bytes, sorted. Sizes found by static analysis.
-const SIZE_CLASSES: [usize; 13] = [48, 64, 192, 2048, 4096, 6144, 8192, 8208, 12288, 24576, 32784, 49152, 264368];
-const NUMBER_OF_SIZE_CLASSES: usize = SIZE_CLASSES.len();
+/// Block sizes in bytes, sorted. Sizes found by static analysis.
+const fn size_classes() -> [usize; 13] {
+    [48, 64, 192, 2048, 4096, 6144, 8192, 8208, 12288, 24576, 32784, 49152, 264368]
+}
+
+const NUMBER_OF_SIZE_CLASSES: usize = size_classes().len();
 
 // All class sizes are multiples of this, so every block stays aligned to it without padding.
 const BLOCK_ALIGNMENT: usize = 16;
@@ -37,13 +40,14 @@ const NOT_A_HEAP_BLOCK: &str = "Bug. The heap allocator got back memory it never
 
 // Checked at compile time, so editing the table cannot break the invariants.
 const _: () = {
+    let classes = size_classes();
     assert!(BLOCK_ALIGNMENT.is_multiple_of(align_of::<*mut u8>()));
     let mut class = 0;
     while class < NUMBER_OF_SIZE_CLASSES {
-        assert!(SIZE_CLASSES[class].is_multiple_of(BLOCK_ALIGNMENT));
+        assert!(classes[class].is_multiple_of(BLOCK_ALIGNMENT));
         // Every free block has room for its next pointer.
-        assert!(SIZE_CLASSES[class] >= size_of::<*mut u8>());
-        assert!(class == 0 || SIZE_CLASSES[class - 1] < SIZE_CLASSES[class]);
+        assert!(classes[class] >= size_of::<*mut u8>());
+        assert!(class == 0 || classes[class - 1] < classes[class]);
         class += 1;
     }
 };
@@ -110,14 +114,15 @@ struct SizeClassHeap {
     start: ConfidentialMemoryAddress,
     end: *const usize,
     unused: usize,
-    free_lists: [*mut u8; NUMBER_OF_SIZE_CLASSES],
+    free_lists: [*mut u8; 13],
 }
 
 unsafe impl Send for SizeClassHeap {}
 
 impl SizeClassHeap {
-    fn new(start: ConfidentialMemoryAddress, end: *const usize) -> Self {
-        Self { start, end, unused: 0, free_lists: [null_mut(); NUMBER_OF_SIZE_CLASSES] }
+    fn new(start: ConfidentialMemoryAddress, limit: *const usize) -> Self {
+        let no_block = null_mut();
+        Self { start, end: limit, unused: 0, free_lists: [no_block; 13] }
     }
 
     fn allocate(&mut self, layout: Layout) -> Option<ConfidentialMemoryAddress> {
@@ -125,7 +130,7 @@ impl SizeClassHeap {
             // limitation: no special alignemnts supported right now.
             return None;
         }
-        let class = size_class_of(layout.size())?;
+        let (class, block_size) = size_class_of(layout.size())?;
 
         // check free list of class
         if let Some(block) = self.pop_free_block(class) {
@@ -133,12 +138,12 @@ impl SizeClassHeap {
         }
 
         // free list was empty, use bump allocator
-        self.take_unused_memory(SIZE_CLASSES[class])
+        self.take_unused_memory(block_size)
     }
 
     // Returns ownership of a whole size-class block to the heap's free list.
     fn deallocate(&mut self, pointer: *mut u8, layout: Layout) {
-        let class = size_class_of(layout.size()).unwrap();
+        let (class, _) = size_class_of(layout.size()).unwrap();
 
         // insert old head as next pointer
         unsafe { pointer.cast::<*mut u8>().write(self.free_lists[class]) };
@@ -170,17 +175,22 @@ impl SizeClassHeap {
 
     // Turns an offset into an address
     fn block_at(&self, offset: usize) -> Option<ConfidentialMemoryAddress> {
-        MemoryLayout::read().confidential_address_at_offset_bounded(&self.start, offset, self.end).ok()
+        let start = &self.start;
+        let end = self.end;
+        match MemoryLayout::read().confidential_address_at_offset_bounded(start, offset, end) {
+            Ok(address) => Some(address),
+            Err(_) => None,
+        }
     }
 }
 
-// Index of the smallest class that fits. None if largest size class is too small.
-fn size_class_of(size: usize) -> Option<usize> {
-    // could be improved. E.g. array lookup for "fast path".
+/// Index and block size of the smallest fitting class, or `None` if no class fits.
+fn size_class_of(size: usize) -> Option<(usize, usize)> {
     let mut class = 0;
     while class < NUMBER_OF_SIZE_CLASSES {
-        if size <= SIZE_CLASSES[class] {
-            return Some(class);
+        let block_size = size_classes()[class];
+        if size <= block_size {
+            return Some((class, block_size));
         }
         class += 1;
     }
