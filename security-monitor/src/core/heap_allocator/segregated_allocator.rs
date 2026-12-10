@@ -30,6 +30,8 @@ use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 use spin::{Mutex, Once};
 
+mod verification_tests;
+
 /// Block sizes in bytes, sorted. Sizes found by static analysis.
 #[rr::returns("heap_size_classes")]
 const fn size_classes() -> [usize; 13] {
