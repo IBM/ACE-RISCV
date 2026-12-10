@@ -33,18 +33,16 @@ const NUMBER_OF_SIZE_CLASSES: usize = SIZE_CLASSES.len();
 
 // All class sizes are multiples of this, so every block stays aligned to it without padding.
 const BLOCK_ALIGNMENT: usize = 16;
-// Ends a free list.
-const NO_BLOCK: usize = usize::MAX;
 const NOT_A_HEAP_BLOCK: &str = "Bug. The heap allocator got back memory it never handed out";
 
 // Checked at compile time, so editing the table cannot break the invariants.
 const _: () = {
-    assert!(BLOCK_ALIGNMENT.is_multiple_of(align_of::<usize>()));
+    assert!(BLOCK_ALIGNMENT.is_multiple_of(align_of::<*mut u8>()));
     let mut class = 0;
     while class < NUMBER_OF_SIZE_CLASSES {
         assert!(SIZE_CLASSES[class].is_multiple_of(BLOCK_ALIGNMENT));
-        // assert all size classes fit into the intrusive data structure:
-        assert!(SIZE_CLASSES[class] >= size_of::<usize>());
+        // Every free block has room for its next pointer.
+        assert!(SIZE_CLASSES[class] >= size_of::<*mut u8>());
         assert!(class == 0 || SIZE_CLASSES[class - 1] < SIZE_CLASSES[class]);
         class += 1;
     }
@@ -92,18 +90,18 @@ unsafe impl GlobalAlloc for SegregatedAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        self.heap.get().expect(NOT_A_HEAP_BLOCK).lock().deallocate(pointer.addr(), layout);
+        self.heap.get().expect(NOT_A_HEAP_BLOCK).lock().deallocate(pointer, layout);
     }
 }
 
-// All offsets are relative to start (ConfidentialMemoryAddress).
+// The bump offset is relative to start (ConfidentialMemoryAddress).
 // Some possible invariants:
 // - start is aligned to BLOCK_ALIGNMENT
 // - heap "owns" `[start, end)
 // - [start + unused, end) was never returned by alloc
 // - free_lists[x] content is one of the following:
-//   - NO_BLOCK: value for empty list
-//   - <head>: offset of a free block of SIZE_CLASSES[x] bytes, whose first word holds the offset of the next free block of that class.
+//   - null: value for empty list
+//   - <head>: pointer to a free block of SIZE_CLASSES[x] bytes, whose first word holds the next pointer of that class.
 // - all blocks are disjoint (no overlaps)
 // - blocks are in [start, start + unused)
 // - unused <= end - start
@@ -112,14 +110,14 @@ struct SizeClassHeap {
     start: ConfidentialMemoryAddress,
     end: *const usize,
     unused: usize,
-    free_lists: [usize; NUMBER_OF_SIZE_CLASSES],
+    free_lists: [*mut u8; NUMBER_OF_SIZE_CLASSES],
 }
 
 unsafe impl Send for SizeClassHeap {}
 
 impl SizeClassHeap {
     fn new(start: ConfidentialMemoryAddress, end: *const usize) -> Self {
-        Self { start, end, unused: 0, free_lists: [NO_BLOCK; NUMBER_OF_SIZE_CLASSES] }
+        Self { start, end, unused: 0, free_lists: [null_mut(); NUMBER_OF_SIZE_CLASSES] }
     }
 
     fn allocate(&mut self, layout: Layout) -> Option<ConfidentialMemoryAddress> {
@@ -138,31 +136,28 @@ impl SizeClassHeap {
         self.take_unused_memory(SIZE_CLASSES[class])
     }
 
-    // precondition: address was once returned by self.take_unused_memory in self.allocate
-    fn deallocate(&mut self, address: usize, layout: Layout) {
-        // replace usize addr by pointer
-        let class = size_class_of(layout.size()).expect(NOT_A_HEAP_BLOCK);
-        let offset = address.checked_sub(self.start.as_usize()).expect(NOT_A_HEAP_BLOCK);
-        let block = self.block_at(offset).expect(NOT_A_HEAP_BLOCK);
+    // Returns ownership of a whole size-class block to the heap's free list.
+    fn deallocate(&mut self, pointer: *mut u8, layout: Layout) {
+        let class = size_class_of(layout.size()).unwrap();
 
         // insert old head as next pointer
-        unsafe { block.write_volatile(self.free_lists[class]) };
+        unsafe { pointer.cast::<*mut u8>().write(self.free_lists[class]) };
         // replace old head
-        self.free_lists[class] = offset;
+        self.free_lists[class] = pointer;
     }
 
     // takes a block from the free-list of class
     fn pop_free_block(&mut self, class: usize) -> Option<ConfidentialMemoryAddress> {
         let head = self.free_lists[class];
-        if head == NO_BLOCK {
+        if head.is_null() {
             // empty
             return None;
         }
-        let block: ConfidentialMemoryAddress = self.block_at(head)?;
 
-        // remove this block from the free-list and replace it by the address written in block
-        self.free_lists[class] = unsafe { block.read_volatile() };
-        Some(block)
+        let next = unsafe { head.cast::<*mut u8>().read() };
+        self.free_lists[class] = next;
+
+        Some(ConfidentialMemoryAddress::new(head.cast::<usize>()))
     }
 
     fn take_unused_memory(&mut self, size: usize) -> Option<ConfidentialMemoryAddress> {

@@ -30,7 +30,7 @@ impl ConfidentialMemoryAddress {
     #[rr::requires("(MEMORY_CONFIG.(conf_start).(loc_a) ≤ address.(loc_a) < MEMORY_CONFIG.(conf_end).(loc_a))%Z")]
     #[rr::returns("address")]
     // TODO this should be unsafe
-    pub(super) fn new(address: *mut usize) -> Self {
+    pub(in crate::core) fn new(address: *mut usize) -> Self {
         Self(address)
     }
 
