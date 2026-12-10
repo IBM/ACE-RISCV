@@ -6,6 +6,7 @@ use crate::error::Error;
 use allocator::LockedLinkedListAllocator as HeapAllocator;
 
 mod allocator;
+mod segregated_allocator;
 
 /// global allocator allocates memory on the security monitor's heap.
 #[global_allocator]
