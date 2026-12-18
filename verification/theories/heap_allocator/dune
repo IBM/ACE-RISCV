@@ -1,0 +1,7 @@
+(rocq.theory
+ (name ace.theories.heap_allocator)
+  (package ace)
+  (generate_project_file)
+ (flags -w -notation-overridden -w -redundant-canonical-projection)
+ (synopsis "Heap allocator ownership invariant")
+ (theories Stdlib stdpp iris iris_contrib Ltac2 radium lithium lrust Equations refinedrust))
